@@ -3,7 +3,7 @@ resolution, trust scoring, and HRR-based compositional retrieval. Original plugi
 Config in $HERMES_HOME/config.yaml under plugins.hermes-memory-store: db_path ($HERMES_HOME/memory_store.db),
 auto_extract (false), default_trust (0.5), min_trust_threshold (0.3), temporal_decay_half_life (0),
 hrr_dim (1024), hrr_weight (0.3), mirror_memory_writes (false), prefetch_min_coverage (0.3),
-prefetch_repeat_turns (6), prefetch_presence_gate (false), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
+prefetch_repeat_turns (6), prefetch_presence_gate (false), prefetch_max_hints (0 = off), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
 user | chat | thread); search by meaning, online and off by default: embeddings (off | on), embedding_url,
 embedding_model, embedding_key_env, embedding_dimensions, embedding_timeout, embedding_min_score,
 embedding_prefetch_facts, embedding_weight, embedding_space, embedding_catch_up_seconds (embeddings.py, README).
@@ -35,6 +35,7 @@ from . import embeddings
 from .dates import absolutize
 from . import holographic as hrr
 from . import recall_check
+from . import recall_log
 from . import rerank
 from .text import (  # they lived here, and tests import _split_tags from the package
     _KW_MARK, _MAX_KEYWORD_CHARS, _MAX_KEYWORDS, _join_tags, _keywords, _split_tags)
@@ -940,6 +941,12 @@ class HolographicMemoryProvider(MemoryProvider):
         if self._max_tokens < 0:
             self._config_problems.append("plugins.hermes-memory-store.prefetch_max_tokens must be 0 (off) or more")
             self._max_tokens = 0
+        # Wiki pointers are page stubs, not claims, and the block holds five lines: with prefetch_max_hints set a
+        # pointer may fill the block but never crowd it. 0 keeps every pointer ranking lets in (the measured default).
+        self._max_hints = self._number("prefetch_max_hints", 0, int)
+        if self._max_hints < 0:
+            self._config_problems.append("plugins.hermes-memory-store.prefetch_max_hints must be 0 (off) or more")
+            self._max_hints = 0
         self._budget_last: dict = {}  # the last budgeted recall: kept / dropped / tokens (counts only)
         self._budget_dropped = 0  # facts the budget left out since the provider started
         self._default_trust = self._number("default_trust", 0.5)
@@ -1098,6 +1105,9 @@ class HolographicMemoryProvider(MemoryProvider):
             {"key": "prefetch_max_tokens", "description": "Approximate tokens the facts recalled before a turn may "
              "take, header included (0 = off: up to five facts). A fact that does not fit is left out whole; the budget "
              "itself never cuts a line (the 300-character line cap still applies)", "default": current("prefetch_max_tokens", "0")},
+            {"key": "prefetch_max_hints", "description": "How many wiki pointers ([WIKI HINT] page stubs) one recall "
+             "block may hold; 0 = no cap (they rank below real facts and fill the block). Lower = more room for facts",
+             "default": current("prefetch_max_hints", "0")},
             {"key": "prefetch_presence_gate", "description": "Do not inject a fact this session already injected "
              "while it is still visible - its exact line inside a <memory-context> block, or its (fact_id, content) "
              "in a fact_store result. Off: today's window alone, byte for byte (an experiment while it is measured)",
@@ -1464,6 +1474,8 @@ class HolographicMemoryProvider(MemoryProvider):
                          + self._recall_suffix(sources.get(f["fact_id"]), revised.get(f["fact_id"])) for f in fresh]
                 if self._max_tokens:  # a refresh carries no attempt line: no room is kept for one
                     fresh, lines = self._budgeted(key, fresh, lines)
+                if self._max_hints:
+                    fresh, lines = self._capped_hints(fresh, lines)
             refresh = self._refresh_only(key, fresh)  # read before _remember moves the injection turns
             # receipts older than the last compaction, read before _remember moves the injection turns: only these
             # may name a block the model no longer reads
@@ -1499,10 +1511,23 @@ class HolographicMemoryProvider(MemoryProvider):
                     receipts.difference_update(stale)
                 self._receipted.move_to_end(key)
             self._counted(fresh)
+            recall_log.log_block(fresh, lines, refresh=refresh, budget=self._budget_last)
             return _PREFETCH_HEADER + "\n" + "\n".join(lines) + (f"{_ATTEMPT_PREFIX}{attempt}" if attempt else "")
         except Exception as e:  # noqa: BLE001 - recall never takes the turn down; _recall_failed says why
             self._recall_failed(e)
             return ""
+
+    def _capped_hints(self, facts: list[dict], lines: list[str]) -> tuple[list[dict], list[str]]:
+        """At most prefetch_max_hints wiki pointers in one block. Ranking order is kept, so the pointers left out are
+        the lowest-ranked ones; their slots stay empty rather than being refilled — the pool was already cut to
+        _PREFETCH_FACTS, and reaching past it would admit a fact the coverage gate rejected."""
+        hints = [i for i, line in enumerate(lines) if recall_log.is_hint(line)]
+        over = len(hints) - self._max_hints
+        if self._max_hints <= 0 or over <= 0:  # 0 = off, also when called directly
+            return facts, lines
+        dropped = set(hints[-over:])
+        return ([f for i, f in enumerate(facts) if i not in dropped],
+                [line for i, line in enumerate(lines) if i not in dropped])
 
     def _budgeted(self, key: str, facts: list[dict], lines: list[str]) -> tuple[list[dict], list[str]]:
         """_within_budget for this block: room for the attempt line is kept only if the block will carry one. A block
