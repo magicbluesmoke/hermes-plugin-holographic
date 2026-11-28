@@ -48,6 +48,14 @@ def test_config_key_is_the_switch_and_the_env_overrides_it(monkeypatch, tmp_path
         "the variable stands in only when the config says nothing"
 
 
+def test_yaml_booleans_are_understood(monkeypatch, tmp_path):
+    """`hermes config set ... on` stores a YAML boolean, not the word."""
+    monkeypatch.delenv(recall_log.ENV, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert recall_log.log_path(True) == os.path.join(str(tmp_path), "logs", recall_log._DEFAULT_NAME)
+    assert recall_log.log_path(False) is None
+
+
 def test_summarize_counts_hints_namespaces_and_keeps_ids_only():
     record = recall_log.summarize(FACTS, [HINT_A, CLAIM, HINT_B], refresh=True, budget={"kept": 3})
 
