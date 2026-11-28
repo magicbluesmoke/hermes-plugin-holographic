@@ -29,12 +29,17 @@ _LINE_PREFIX = re.compile(r"^\s*-\s*#\d+\s*\[[^\]\n]*\]\s*")
 _DEFAULT_NAME = "holographic_recall.jsonl"
 
 
-def log_path() -> str | None:
-    """The file to append to, or None when the log is off."""
-    raw = (os.environ.get(ENV) or "").strip()
+def log_path(config: str = "") -> str | None:
+    """The file to append to, or None when the log is off.
+
+    ``recall_log`` in config.yaml is the switch ("on" -> the profile's logs dir, or a path;
+    off/unset -> nothing). ``HERMES_HOLO_RECALL_LOG`` stands in for it only when the config
+    says nothing: an exported variable must not silently override a written setting.
+    """
+    raw = str(config or "").strip() or (os.environ.get(ENV) or "").strip()
     if not raw or raw.lower() in {"0", "false", "off", "no"}:
         return None
-    if raw == "1":
+    if raw.lower() in {"1", "true", "on", "yes"}:
         home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
         return os.path.join(home, "logs", _DEFAULT_NAME)
     return os.path.expanduser(raw)
@@ -70,9 +75,10 @@ def summarize(facts, lines, *, refresh: bool = False, budget: dict | None = None
     }
 
 
-def log_block(facts, lines, *, refresh: bool = False, budget: dict | None = None) -> dict | None:
+def log_block(facts, lines, *, refresh: bool = False, budget: dict | None = None,
+              config: str = "") -> dict | None:
     """Append one line; never raises into the recall path."""
-    path = log_path()
+    path = log_path(config)
     if not path or not lines:
         return None
     record = summarize(facts, lines, refresh=refresh, budget=budget)

@@ -32,6 +32,22 @@ def test_on_means_the_profile_log_dir(monkeypatch, tmp_path):
     assert recall_log.log_path() == os.path.expanduser("~/elsewhere/blocks.jsonl")
 
 
+def test_config_key_is_the_switch_and_the_env_overrides_it(monkeypatch, tmp_path):
+    """recall_log in config.yaml is the durable switch; the env var is a one-session override."""
+    monkeypatch.delenv(recall_log.ENV, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert recall_log.log_path("on") == os.path.join(str(tmp_path), "logs", recall_log._DEFAULT_NAME)
+    assert recall_log.log_path(str(tmp_path / "c.jsonl")) == str(tmp_path / "c.jsonl")
+    assert recall_log.log_path("off") is None and recall_log.log_path("") is None
+
+    monkeypatch.setenv(recall_log.ENV, "off")
+    assert recall_log.log_path("on"), "a written setting must not be overridden by an exported variable"
+
+    monkeypatch.setenv(recall_log.ENV, "1")
+    assert recall_log.log_path("") == os.path.join(str(tmp_path), "logs", recall_log._DEFAULT_NAME), \
+        "the variable stands in only when the config says nothing"
+
+
 def test_summarize_counts_hints_namespaces_and_keeps_ids_only():
     record = recall_log.summarize(FACTS, [HINT_A, CLAIM, HINT_B], refresh=True, budget={"kept": 3})
 
@@ -86,3 +102,40 @@ def test_only_the_pointer_shape_counts_not_a_fact_quoting_it():
     assert recall_log.is_hint(HINT_A) and recall_log.is_hint(HINT_B)
     for line in (quoted, prose, fenced, CLAIM):
         assert not recall_log.is_hint(line), line
+
+
+def test_the_cap_is_wired_into_a_delivered_block(tmp_path):
+    """Not only the helper: the block prefetch hands the model is capped, and the log reports the capped share.
+
+    A cap exercised only through the helper can be dead wiring — the call site is one line inside a long branch —
+    so this drives the provider end to end on a store whose slots are all page stubs plus one claim."""
+    pointers = [
+        "[WIKI HINT - consult when relevant] Wiki page: alpha/one.md | type: concept | zebracorn note one",
+        "[WIKI HINT - consult when relevant] Wiki page: alpha/two.md | type: concept | zebracorn note two",
+        "[WIKI HINT - consult when relevant] Wiki page: beta/three.md | type: entity | zebracorn note three",
+    ]
+    log = tmp_path / "blocks.jsonl"
+
+    def block(limit: int) -> str:
+        provider = HolographicMemoryProvider({
+            "db_path": str(tmp_path / f"facts-{limit}.db"), "prefetch_max_hints": limit,
+            "prefetch_min_coverage": 0, "prefetch_repeat_turns": 0, "recall_log": str(log),
+        })
+        provider.initialize(session_id="cap")
+        try:
+            for text in pointers:
+                provider._store.add_fact_status(text, category="wiki", entities=["zebracorn"])
+            provider._store.add_fact_status("zebracorn is a test animal", category="general",
+                                            entities=["zebracorn"])
+            return provider.prefetch("zebracorn", session_id="cap")
+        finally:
+            provider.shutdown()
+
+    uncapped = block(0)
+    capped = block(1)
+
+    assert sum("WIKI HINT" in line for line in uncapped.splitlines()) == 3
+    assert sum("WIKI HINT" in line for line in capped.splitlines()) == 1, "the delivered block ignored the cap"
+    assert sum(line.startswith("- #") for line in capped.splitlines()) == 2, "a claim was dropped for a pointer"
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert records[-1]["hints"] == 1 and records[-1]["hint_share"] == 0.5

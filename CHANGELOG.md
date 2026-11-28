@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Wiki pointers can be capped per recall block** (`prefetch_max_hints`, `0` = off). A recall block holds five lines,
+  and `[WIKI HINT]` page stubs rank below real facts without ever crowding the list themselves; on a store whose
+  pointer facts are crowded into the top of the ranking they can still take most of the block. With a cap the
+  lowest-ranked pointers past it are left out and their slots stay empty — reaching past the pool would admit a fact
+  the coverage gate rejected. Pointers are recognised by the same shape `entities.py` reads, so a fact that quotes or
+  mentions the marker is a claim, not a pointer. `recall_log` (off by default; `on` writes the profile's logs dir, a
+  path writes there, and an exported `HERMES_HOLO_RECALL_LOG` stands in when the key is unset) appends one JSON line
+  per delivered block — fact count, pointer count, pointer share, namespaces, approximate size, ids and categories,
+  never fact text — so the cap is chosen from live traffic. See README, `prefetch_max_hints` and `recall_log`.
+
 ## 0.33.2 — 2026-11-28
 
 ### Fixed
