@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Wiki pointers can be capped per recall block** (`prefetch_max_hints`, `0` = off, today's block byte for byte). A
+  recall block holds five lines, and a `[WIKI HINT]` fact is a page stub, not a claim; a store that has seen a lot of
+  wiki ingest can fill most of the block with stubs. Past the cap the lowest-ranked pointers are left out and their
+  slots stay empty rather than admitting a fact the coverage gate rejected; a claim is never dropped. A pointer is a
+  fact whose own text starts the pointer line (`entities.is_wiki_pointer`), and it counts only when it is one the
+  linker links: the same path checks on the same text, code blanked out as the linker blanks it, and only the first
+  line is read. A fraction and a negative are refused, as for
+  `prefetch_max_tokens`. The cap runs before `prefetch_max_tokens`:
+  with the budget first, a pointer ranked above a claim could take the claim's tokens and then be capped away. See
+  README.
+- **The delivered block can be measured** (`recall_log`, `off`). `on` appends one JSON line per delivered recall block to
+  `$HERMES_HOME/logs/holographic_recall.jsonl`, a path writes there, and `HERMES_HOLO_RECALL_LOG` stands in while the key is
+  unset (a written value always wins). It holds counts only — block size, pointer lines, their namespaces, delivered ids
+  and categories, the budget's kept/dropped — never fact text: the question it answers is what share of the slots the
+  model actually sees are page stubs, on live traffic instead of an eval corpus. A pointer is counted by the definition
+  the cap uses (`entities.is_wiki_pointer` on the fact's text, code blanked out), so the log cannot credit a share the
+  cap would not remove, or miss one it would. A write that fails is dropped; recall is never taken down by its log.
+  One JSON object per line.
+
 ## 0.37.0 — 2026-12-04
 
 Point (1) of issue #159 (reported by magicbluesmoke): an unhelpful vote leaves a count, as a helpful one does.
