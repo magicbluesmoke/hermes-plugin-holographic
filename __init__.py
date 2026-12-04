@@ -3,7 +3,7 @@ resolution, trust scoring, and HRR-based compositional retrieval. Original plugi
 Config in $HERMES_HOME/config.yaml under plugins.hermes-memory-store: db_path ($HERMES_HOME/memory_store.db),
 auto_extract (false), default_trust (0.5), min_trust_threshold (0.3), temporal_decay_half_life (0),
 hrr_dim (1024), hrr_weight (0.3), mirror_memory_writes (false), prefetch_min_coverage (0.3),
-prefetch_repeat_turns (6), prefetch_presence_gate (false), prefetch_max_hints (0 = off), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
+prefetch_repeat_turns (6), prefetch_presence_gate (false), prefetch_max_hints (0 = off), recall_log (off | on | path), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
 user | chat | thread); search by meaning, online and off by default: embeddings (off | on), embedding_url,
 embedding_model, embedding_key_env, embedding_dimensions, embedding_timeout, embedding_min_score,
 embedding_prefetch_facts, embedding_weight, embedding_space, embedding_catch_up_seconds (embeddings.py, README).
@@ -35,6 +35,7 @@ from . import embeddings
 from .dates import absolutize
 from . import holographic as hrr
 from . import recall_check
+from . import recall_log
 from . import rerank
 from .text import (  # they lived here, and tests import _split_tags from the package
     _KW_MARK, _MAX_KEYWORD_CHARS, _MAX_KEYWORDS, _join_tags, _keywords, _split_tags)
@@ -960,6 +961,9 @@ class HolographicMemoryProvider(MemoryProvider):
         if self._max_hints < 0:
             self._config_problems.append("plugins.hermes-memory-store.prefetch_max_hints must be a whole number, 0 (off) or more")
             self._max_hints = 0
+        # Composition log: off unless recall_log says "on" (profile logs dir) or names a path; HERMES_HOLO_RECALL_LOG
+        # stands in when the key is unset. A log is a diagnostic, never a recall dependency.
+        self._recall_log = str(self._config.get("recall_log", "") or "").strip()
         self._budget_last: dict = {}  # the last budgeted recall: kept / dropped / tokens (counts only)
         self._budget_dropped = 0  # facts the budget left out since the provider started
         self._default_trust = self._number("default_trust", 0.5)
@@ -1131,6 +1135,11 @@ class HolographicMemoryProvider(MemoryProvider):
              "block may hold; 0 = no cap (a pointer ranks like any other fact and fills the block). Lower = fewer page "
              "stubs, not more facts: a slot the cap frees stays empty",
              "default": current("prefetch_max_hints", "0")},
+            {"key": "recall_log", "description": "Append one JSON line per delivered recall block (counts, ids, "
+             "categories - never fact text) so the pointer share is measured on live traffic. 'on' writes "
+             "$HERMES_HOME/logs/holographic_recall.jsonl; a path writes there; off = nothing "
+             "(HERMES_HOLO_RECALL_LOG stands in when this key is unset)",
+             "default": current("recall_log", "off")},
             {"key": "prefetch_presence_gate", "description": "Do not inject a fact this session already injected "
              "while it is still visible - its exact line inside a <memory-context> block, or its (fact_id, content) "
              "in a fact_store result. Off: today's window alone, byte for byte (an experiment while it is measured)",
@@ -1544,6 +1553,7 @@ class HolographicMemoryProvider(MemoryProvider):
                     receipts.difference_update(stale)
                 self._receipted.move_to_end(key)
             self._counted(fresh)
+            recall_log.log_block(fresh, lines, refresh=refresh, budget=self._budget_last, config=self._recall_log)
             return _PREFETCH_HEADER + "\n" + "\n".join(lines) + (f"{_ATTEMPT_PREFIX}{attempt}" if attempt else "")
         except Exception as e:  # noqa: BLE001 - recall never takes the turn down; _recall_failed says why
             self._recall_failed(e)
