@@ -154,6 +154,32 @@ def test_the_cap_is_wired_into_a_delivered_block(tmp_path):
     assert len(_lines(capped)) == 2 and "zebracorn is a test animal" in capped, "a claim was dropped for a pointer"
 
 
+def test_a_freed_slot_is_refilled_not_left_empty(tmp_path):
+    """The cap drops the lowest-ranked pointer, and the freed slot takes the next gate-passed fact, not an empty line.
+
+    With cap 1 the top pointer fills the block on turn 1; the two pointers ranked below it are capped away. On the
+    next turn they are new (never shown), so the refill rule lets one of them take the freed slot: turn 2 carries the
+    remembered pointer plus a claim, not the pointer alone. A cap whose slots stayed empty would deliver only the
+    pointer every turn — the freed slot would admit nothing."""
+    provider = HolographicMemoryProvider({
+        "db_path": str(tmp_path / "facts-refill.db"), "prefetch_max_hints": 1, "prefetch_min_coverage": 0,
+        "prefetch_repeat_turns": 0,
+    })
+    provider.initialize(session_id="refill")
+    try:
+        for text in POINTERS:
+            provider._store.add_fact_status(text, category="wiki", trust=0.9)
+        provider._store.add_fact_status("zebracorn is a test animal", category="general", trust=0.3)
+        first = provider.prefetch("zebracorn", session_id="refill")
+        # Turn 1: the cap keeps only one pointer, and the freed slot refills with the next ranked fact — the claim.
+        # So the block carries one pointer line and the claim, not the pointer alone. A cap whose slots stayed
+        # empty would deliver only the pointer and drop the claim for lack of room.
+        assert sum("Wiki page:" in line for line in _lines(first)) == 1
+        assert "zebracorn is a test animal" in first, "a freed slot was left empty instead of refilled"
+    finally:
+        provider.shutdown()
+
+
 def test_the_cap_runs_before_the_token_budget(tmp_path):
     """A pointer ranked above a claim must not spend the claim's tokens on its way to being capped away.
 

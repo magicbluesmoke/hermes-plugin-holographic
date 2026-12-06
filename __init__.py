@@ -3,7 +3,7 @@ resolution, trust scoring, and HRR-based compositional retrieval. Original plugi
 Config in $HERMES_HOME/config.yaml under plugins.hermes-memory-store: db_path ($HERMES_HOME/memory_store.db),
 auto_extract (false), default_trust (0.5), min_trust_threshold (0.3), temporal_decay_half_life (0),
 hrr_dim (1024), hrr_weight (0.3), mirror_memory_writes (false), prefetch_min_coverage (0.3),
-prefetch_repeat_turns (6), prefetch_presence_gate (false), prefetch_max_hints (0 = off), recall_log (off | on | path), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
+prefetch_repeat_turns (6), prefetch_presence_gate (false), prefetch_max_hints (0 = off), graph_expansion (false), recall_indicator (true), recall_source (off | short), cron_writes (true), scope (profile |
 user | chat | thread); search by meaning, online and off by default: embeddings (off | on), embedding_url,
 embedding_model, embedding_key_env, embedding_dimensions, embedding_timeout, embedding_min_score,
 embedding_prefetch_facts, embedding_weight, embedding_space, embedding_catch_up_seconds (embeddings.py, README).
@@ -35,7 +35,6 @@ from . import embeddings
 from .dates import absolutize
 from . import holographic as hrr
 from . import recall_check
-from . import recall_log
 from . import rerank
 from .text import (  # they lived here, and tests import _split_tags from the package
     _KW_MARK, _MAX_KEYWORD_CHARS, _MAX_KEYWORDS, _join_tags, _keywords, _split_tags)
@@ -956,14 +955,13 @@ class HolographicMemoryProvider(MemoryProvider):
             self._config_problems.append("plugins.hermes-memory-store.prefetch_max_tokens must be a whole number, 0 (off) or more")
             self._max_tokens = 0
         # Wiki pointers are page stubs, not claims, and the block holds five lines: with prefetch_max_hints set a
-        # pointer may fill the block but never crowd it. 0 keeps every pointer ranking lets in (the default).
+        # pointer may fill the block but never crowd it. 0 keeps every pointer ranking lets in (the default). A bool
+        # is refused like a fraction (true would read as a cap of 1); a capped pointer comes back later when a freed
+        # slot refills with the next gate-passed fact.
         self._max_hints = self._whole("prefetch_max_hints", 0)
         if self._max_hints < 0:
             self._config_problems.append("plugins.hermes-memory-store.prefetch_max_hints must be a whole number, 0 (off) or more")
             self._max_hints = 0
-        # Composition log: off unless recall_log says "on" (profile logs dir) or names a path; HERMES_HOLO_RECALL_LOG
-        # stands in when the key is unset. A log is a diagnostic, never a recall dependency.
-        self._recall_log = str(self._config.get("recall_log", "") or "").strip()
         self._budget_last: dict = {}  # the last budgeted recall: kept / dropped / tokens (counts only)
         self._budget_dropped = 0  # facts the budget left out since the provider started
         self._default_trust = self._number("default_trust", 0.5)
@@ -1060,10 +1058,12 @@ class HolographicMemoryProvider(MemoryProvider):
 
     def _whole(self, key: str, default: int) -> int:
         """_number(key, default, int), but a fraction is refused instead of truncated: int() would make 0.5 a 0 (no
-        limit) and 60.9 a 60 without a word. -1 means refused for both a fraction and a value under zero; the caller
-        names the key in _config_problems and falls back to its default."""
+        limit) and 60.9 a 60 without a word. A bool is refused too — true / false is an int, so `prefetch_max_hints:
+        true` would read as a cap of 1 with no word (a fraction like 0.5 is caught first, then a bool). -1 means
+        refused for both a fraction and a value under zero; the caller names the key in _config_problems and falls
+        back to its default."""
         raw = self._config.get(key, default)
-        if isinstance(raw, float) and not raw.is_integer():
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
             return -1
         return int(self._number(key, default, int))
 
@@ -1133,13 +1133,9 @@ class HolographicMemoryProvider(MemoryProvider):
              "itself never cuts a line (the 300-character line cap still applies)", "default": current("prefetch_max_tokens", "0")},
             {"key": "prefetch_max_hints", "description": "How many wiki pointers ([WIKI HINT] page stubs) one recall "
              "block may hold; 0 = no cap (a pointer ranks like any other fact and fills the block). Lower = fewer page "
-             "stubs, not more facts: a slot the cap frees stays empty",
+             "stubs, not more facts: a pointer the cap frees is refilled with the next gate-passed fact, so a lower cap "
+             "means fewer stubs, not empty slots",
              "default": current("prefetch_max_hints", "0")},
-            {"key": "recall_log", "description": "Append one JSON line per delivered recall block (counts, ids, "
-             "categories - never fact text) so the pointer share is measured on live traffic. 'on' writes "
-             "$HERMES_HOME/logs/holographic_recall.jsonl; a path writes there; off = nothing "
-             "(HERMES_HOLO_RECALL_LOG stands in when this key is unset)",
-             "default": current("recall_log", "off")},
             {"key": "prefetch_presence_gate", "description": "Do not inject a fact this session already injected "
              "while it is still visible - its exact line inside a <memory-context> block, or its (fact_id, content) "
              "in a fact_store result. Off: today's window alone, byte for byte (an experiment while it is measured)",
@@ -1496,15 +1492,9 @@ class HolographicMemoryProvider(MemoryProvider):
                 fresh, by_meaning = self._unified_stream(query, meaning, candidates, key, turn)
             else:
                 fresh, by_meaning = self._off_layout(query, meaning, key, turn, candidates)
-            if self._max_hints:  # BEFORE the budget: the budget is greedy in rank order, so a pointer ranked above a
-                # claim would take the claim's tokens and then be capped away, losing a fact that would have fit
-                kept = self._capped_hints(fresh)
-                if len(kept) < len(fresh):  # the journal says what the cap removed, not only what the candidates saw
-                    stayed = {id(f) for f in kept}
-                    # `rejected_`, so experience_report names it as the fact's decision rather than
-                    # "not_emitted_reason_not_recorded" (review).
-                    self._observe("rejected_hint_cap", [f for f in fresh if id(f) not in stayed])
-                fresh = kept
+            # The cap runs inside each layout BEFORE the cut-to-five (_off_layout, _unified_stream), so a freed slot
+            # refills with the next gate-passed fact on a later turn. No second pass here: the layouts already hold
+            # at most prefetch_max_hints pointers and the budget below still trims tokens from the survivors.
             lines = []
             if fresh:
                 sources = self._store.current_sources([f["fact_id"] for f in fresh]) if self._recall_source else {}
@@ -1553,7 +1543,6 @@ class HolographicMemoryProvider(MemoryProvider):
                     receipts.difference_update(stale)
                 self._receipted.move_to_end(key)
             self._counted(fresh)
-            recall_log.log_block(fresh, lines, refresh=refresh, budget=self._budget_last, config=self._recall_log)
             return _PREFETCH_HEADER + "\n" + "\n".join(lines) + (f"{_ATTEMPT_PREFIX}{attempt}" if attempt else "")
         except Exception as e:  # noqa: BLE001 - recall never takes the turn down; _recall_failed says why
             self._recall_failed(e)
@@ -1561,11 +1550,8 @@ class HolographicMemoryProvider(MemoryProvider):
 
     def _capped_hints(self, facts: list[dict]) -> list[dict]:
         """At most prefetch_max_hints wiki pointers in one block. Ranking order is kept, so the pointers left out are
-        the lowest-ranked ones; their slots stay empty rather than being refilled — the pool was already cut (five
-        lexical facts, plus the meaning and entity ones in the off layout, entity extras last), and reaching past it
-        would admit a fact the coverage gate rejected. A pointer is recognised by its content
-        (entities.is_wiki_pointer), so only a line the linker would link counts, and only a fact whose first line is
-        the pointer: a claim is never dropped, whatever its text quotes."""
+        the lowest-ranked ones; a pointer the cap frees is not dropped but refilled with the next gate-passed fact —
+        this runs before the layout's cut-to-five, so a freed slot takes the next ranked fact, not an empty line."""
         cap: int = self._max_hints
         if cap <= 0:  # 0 = off, also when called directly
             return facts
@@ -1806,7 +1792,13 @@ class HolographicMemoryProvider(MemoryProvider):
                     fresh = ([union[i] for i in keep] if keep else []) + union[len(ranked):]
                 self._observe("rerank_window_admitted", fresh)
                 self._observe("rerank", [], outcome)
-                picked = _free_places(fresh, rescued | keyword_only)[:_PREFETCH_FACTS]
+                # Cap BEFORE _free_places and the cut-to-five: a pointer ranked above a claim must not take a slot
+                # the layout would otherwise give the claim, so the freed slot refills with the next gate-passed fact.
+                kept = self._capped_hints(fresh)
+                if len(kept) < len(fresh):  # the journal says what the cap removed, not only what the candidates saw
+                    stayed = {id(f) for f in kept}
+                    self._observe("rejected_hint_cap", [f for f in fresh if id(f) not in stayed])
+                picked = _free_places(kept, rescued | keyword_only)[:_PREFETCH_FACTS]
                 # a fact met only in its keywords weighs less: after the others, whatever the reranker said of its text
                 return ([f for f in picked if f["fact_id"] not in keyword_only]
                         + [f for f in picked if f["fact_id"] in keyword_only]), by_meaning
@@ -1838,8 +1830,14 @@ class HolographicMemoryProvider(MemoryProvider):
             self._observe("fallback_candidates", candidates)
         gate = self._retriever.relevant(query, candidates, self._min_coverage)
         self._observe("coverage_admitted", gate)
-        fresh = [f for f in gate
-                 if self._not_recent(key, f, turn) and self._recallable(f)][:_PREFETCH_FACTS]
+        # Cap BEFORE the cut-to-five: a pointer ranked above a claim must not take a slot the layout would
+        # otherwise give the claim, so the freed slot refills with the next gate-passed fact on a later turn.
+        recent = [f for f in gate if self._not_recent(key, f, turn) and self._recallable(f)]
+        kept = self._capped_hints(recent)
+        if len(kept) < len(recent):  # the journal says what the cap removed, not only what the candidates saw
+            stayed = {id(f) for f in kept}
+            self._observe("rejected_hint_cap", [f for f in recent if id(f) not in stayed])
+        fresh = kept[:_PREFETCH_FACTS]
         # Streams 2 and 3 with the same function as the _unified_stream fallback (point 4(1)): here
         # have = only the five stored lexical facts.
         meaning_facts, entity_facts, by_meaning = self._stream_extras(
