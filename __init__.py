@@ -4759,6 +4759,12 @@ class HolographicMemoryProvider(MemoryProvider):
                 self._confirm_said_again(result, fact_id, origin)
         if created:
             check = self._retriever.write_check(fact_id)
+            settled = self._settle_write(fact_id)
+            if settled:  # arXiv:2612.36217v1 §3: the contradiction is retired at write time, not left for the agent
+                ended = {s["loser_fact_id"] for s in settled}
+                check = {**check, "possible_conflicts": [c for c in check.get("possible_conflicts", ())
+                                                         if c.get("fact_id") not in ended]}
+                result["settled"] = settled
             result.update({k: v for k, v in check.items() if v})
             if check["possible_conflicts"] or check["similar"] or check.get("past_versions"):
                 result["hint"] = (f"If one of these changed into the new fact, run forget {{fact_id: {fact_id}}} and change "
@@ -4774,6 +4780,18 @@ class HolographicMemoryProvider(MemoryProvider):
                 result["hint"] = (f"The user asked to forget this (fact #{gone['fact_id']}, {gone['forgotten_at'][:10]}). "
                                   f"Keep it only if they asked to remember it again; otherwise forget {{fact_id: {fact_id}}}.")
         return _dumps(result)
+
+    def _settle_write(self, fact_id: int) -> list:
+        """Conflicts the just-written fact settles under ${HERMES_HOME}/memory-rules.yaml, in the way of
+        arXiv:2612.36217v1 §3: a list of {loser_fact_id, winner_fact_id, note, ...}; [] when there is no rule file
+        or nothing matches. A fault here never fails the add that has already committed: it is logged, and the answer
+        carries no `settled`."""
+        from . import settlement
+        try:
+            return settlement.settle_write(self._store, self._home, fact_id)
+        except Exception as exc:  # noqa: BLE001 - the write is done; a broken rule file must not undo its answer
+            logger.warning("holographic settlement: skipped for #%s (%s)", fact_id, type(exc).__name__)
+            return []
 
     def _confirm_said_again(self, result: dict, fact_id: int, origin) -> None:
         """An add of a text a current fact already holds, said or confirmed by the person in a later session than
